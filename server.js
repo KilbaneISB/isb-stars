@@ -5,7 +5,6 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from "@google/genai";
-import { SUBJECTS, MAX_SUBJECT_XP } from './constants.js';
 
 // --- Server Setup ---
 const app = express();
@@ -24,12 +23,20 @@ app.use(express.static(staticRoot));
 // Always expose /faces for avatars during dev and prod
 const publicFacesDir = path.join(__dirname, 'public', 'faces');
 if (fs.existsSync(publicFacesDir)) {
-    app.use('/faces', express.static(publicFacesDir));
+    app.use('/faces', express.static(publicFacesDir, {
+        setHeaders: (res) => {
+            res.set('Cache-Control', 'no-store');
+        }
+    }));
 }
 // Expose /items sprites for ground items
 const publicItemsDir = path.join(__dirname, 'public', 'items');
 if (fs.existsSync(publicItemsDir)) {
-    app.use('/items', express.static(publicItemsDir));
+    app.use('/items', express.static(publicItemsDir, {
+        setHeaders: (res) => {
+            res.set('Cache-Control', 'no-store');
+        }
+    }));
 }
 // SPA fallback, but let Socket.IO endpoints pass through
 app.get('*', (req, res, next) => {
@@ -139,6 +146,19 @@ let enemies = [];
 let projectiles = [];
 let items = [];
 const ownerActiveProjectileCounts = new Map();
+const SUBJECTS = [
+    { key: 'pe', label: 'P.E.' },
+    { key: 'english', label: 'English' },
+    { key: 'design', label: 'Design' },
+    { key: 'coding', label: 'Coding' },
+    { key: 'physics', label: 'Physics' },
+    { key: 'chemistry', label: 'Chemistry' },
+    { key: 'biology', label: 'Biology' },
+    { key: 'math', label: 'Math' },
+    { key: 'art', label: 'Art' },
+    { key: 'drama', label: 'Drama' },
+];
+const MAX_SUBJECT_XP = 100;
 // --- Text projectile setup (for players without a subject) ---
 const TEXT_WORDS = ["BUILD", "CODE", "DESIGN", "MAKE", "REFLECT"];
 
@@ -190,12 +210,28 @@ function spawnEnemy(name) {
 }
 
 // --- Items ---
+function normalizeSubjectKey(name) {
+    const raw = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const map = {
+        pe: 'pe', physicaleducation: 'pe',
+        english: 'english',
+        design: 'design',
+        coding: 'coding', code: 'coding',
+        physics: 'physics',
+        chemistry: 'chemistry',
+        biology: 'biology',
+        math: 'math', mathematics: 'math',
+        art: 'art',
+        drama: 'drama'
+    };
+    return map[raw] || raw;
+}
 function loadItemKinds() {
     const itemsDir = path.join(__dirname, 'public', 'items');
     try {
         if (fs.existsSync(itemsDir)) {
             const files = fs.readdirSync(itemsDir).filter(f => imageExtensions.has(path.extname(f).toLowerCase()));
-            const kinds = files.map(f => ({ kind: path.basename(f, path.extname(f)), sprite: `/items/${f}` }));
+            const kinds = files.map(f => ({ kind: path.basename(f, path.extname(f)).toLowerCase(), sprite: `/items/${f}` }));
             if (kinds.length > 0) {
                 console.log(`[items] Loaded ${kinds.length} item sprites from /public/items`);
                 return kinds;
@@ -325,7 +361,7 @@ function gameLoop() {
                         if (killer) {
                             const subj = killer.subject || null;
                             if (subj) {
-                                const key = subj.toLowerCase();
+                                const key = normalizeSubjectKey(subj);
                                 if (!killer.subjectXp) killer.subjectXp = {};
                                 killer.subjectXp[key] = Math.min(MAX_SUBJECT_XP, (killer.subjectXp[key] || 0) + 5);
                             }
@@ -386,7 +422,9 @@ function gameLoop() {
                 if (player.isDead) continue;
                 const dist = Math.hypot(item.position.x - player.position.x, item.position.y - player.position.y);
                 if (dist < item.radius + player.radius) {
-                    player.subject = item.kind;
+                    player.subject = item.kind; // already lowercase
+                    // Initialize XP map if needed
+                    if (!player.subjectXp) player.subjectXp = {};
                     io.to(id).emit('pickup', { kind: item.kind });
                     console.log(`[pickup] ${id} -> ${item.kind}`);
                     picked = true;
