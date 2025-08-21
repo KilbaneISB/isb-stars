@@ -5,6 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from "@google/genai";
+import { SUBJECTS, MAX_SUBJECT_XP } from './constants.js';
 
 // --- Server Setup ---
 const app = express();
@@ -24,6 +25,11 @@ app.use(express.static(staticRoot));
 const publicFacesDir = path.join(__dirname, 'public', 'faces');
 if (fs.existsSync(publicFacesDir)) {
     app.use('/faces', express.static(publicFacesDir));
+}
+// Expose /items sprites for ground items
+const publicItemsDir = path.join(__dirname, 'public', 'items');
+if (fs.existsSync(publicItemsDir)) {
+    app.use('/items', express.static(publicItemsDir));
 }
 // SPA fallback, but let Socket.IO endpoints pass through
 app.get('*', (req, res, next) => {
@@ -56,6 +62,19 @@ function pickRandomFace() {
     if (!faceFiles || faceFiles.length === 0) return undefined;
     const idx = Math.floor(Math.random() * faceFiles.length);
     return `/faces/${faceFiles[idx]}`;
+}
+
+function deriveNameFromAvatar(avatarPath) {
+    try {
+        if (!avatarPath) return 'Player';
+        const base = path.basename(avatarPath).replace(/\.[^/.]+$/, '');
+        const tokens = base.split(/[^A-Za-z0-9]+/).filter(Boolean);
+        if (tokens.length === 0) return 'Player';
+        const last = tokens[tokens.length - 1];
+        return last.charAt(0).toUpperCase() + last.slice(1);
+    } catch {
+        return 'Player';
+    }
 }
 
 // --- Gemini AI Setup ---
@@ -107,29 +126,46 @@ const RESPAWN_TIME_MS = 5000;
 const NUM_ENEMIES = 15;
 const ENEMY_AI_CHANGE_INTERVAL = 120;
 const GAME_TICK_RATE = 1000 / 60; // 60 FPS
+const SHOOT_COOLDOWN_MS = 200; // limit shots per player
+const MAX_ACTIVE_PROJECTILES_PER_PLAYER = 25; // cap per owner
+const DASH_DISTANCE = 200; // total distance covered during dash
+const DASH_DURATION_MS = 220; // duration of dash
+const DASH_COOLDOWN_MS = 5000; // cooldown between dashes
+const DASH_SPEED_PER_MS = DASH_DISTANCE / DASH_DURATION_MS;
 
 // --- Game State ---
 let players = {};
 let enemies = [];
 let projectiles = [];
+let items = [];
+const ownerActiveProjectileCounts = new Map();
+// --- Text projectile setup (for players without a subject) ---
+const TEXT_WORDS = ["BUILD", "CODE", "DESIGN", "MAKE", "REFLECT"];
+
 
 // --- Game Logic ---
 
 function spawnPlayer(socket) {
+    const avatar = pickRandomFace();
     players[socket.id] = {
         id: socket.id,
-        name: 'Player', // Can be customized later
+        name: deriveNameFromAvatar(avatar),
         position: { x: Math.random() * ARENA_WIDTH, y: Math.random() * ARENA_HEIGHT },
         velocity: { x: 0, y: 0 },
         radius: PLAYER_RADIUS,
         color: '#00FFFF',
-        avatar: pickRandomFace(),
+        avatar,
         health: PLAYER_MAX_HEALTH,
         maxHealth: PLAYER_MAX_HEALTH,
         isDead: false,
         respawnTimer: 0,
         kills: 0,
         inputs: {},
+        lastDashAt: 0,
+        isDashing: false,
+        dashRemainingMs: 0,
+        lastMoveDirection: { x: 1, y: 0 },
+        subjectXp: Object.fromEntries(SUBJECTS.map(s => [s.key, 0])),
     };
 }
 
@@ -153,6 +189,43 @@ function spawnEnemy(name) {
     });
 }
 
+// --- Items ---
+function loadItemKinds() {
+    const itemsDir = path.join(__dirname, 'public', 'items');
+    try {
+        if (fs.existsSync(itemsDir)) {
+            const files = fs.readdirSync(itemsDir).filter(f => imageExtensions.has(path.extname(f).toLowerCase()));
+            const kinds = files.map(f => ({ kind: path.basename(f, path.extname(f)), sprite: `/items/${f}` }));
+            if (kinds.length > 0) {
+                console.log(`[items] Loaded ${kinds.length} item sprites from /public/items`);
+                return kinds;
+            }
+        }
+    } catch (e) {
+        console.warn('[items] Failed to read items dir', e);
+    }
+    console.log('[items] No sprites found; using fallback kinds');
+    return [
+        { kind: 'math', sprite: undefined },
+        { kind: 'physics', sprite: undefined },
+        { kind: 'english', sprite: undefined }
+    ];
+}
+let itemKinds = loadItemKinds();
+
+function spawnItemAt(position) {
+    const def = itemKinds[Math.floor(Math.random() * itemKinds.length)];
+    const item = {
+        id: `item-${Math.random()}`,
+        kind: def.kind,
+        position: { x: position.x, y: position.y },
+        radius: 14,
+        sprite: def.sprite
+    };
+    items.push(item);
+    console.log(`[drop] Spawned item`, item);
+}
+
 function gameLoop() {
     // Update player positions based on inputs
     for (const id in players) {
@@ -173,9 +246,42 @@ function gameLoop() {
         if (inputs.s) player.velocity.y = PLAYER_SPEED;
         if (inputs.a) player.velocity.x = -PLAYER_SPEED;
         if (inputs.d) player.velocity.x = PLAYER_SPEED;
-        
-        player.position.x = Math.max(player.radius, Math.min(ARENA_WIDTH - player.radius, player.position.x + player.velocity.x));
-        player.position.y = Math.max(player.radius, Math.min(ARENA_HEIGHT - player.radius, player.position.y + player.velocity.y));
+
+        // Update last non-zero move direction
+        if (player.velocity.x !== 0 || player.velocity.y !== 0) {
+            const len = Math.hypot(player.velocity.x, player.velocity.y) || 1;
+            player.lastMoveDirection = { x: player.velocity.x / len, y: player.velocity.y / len };
+        }
+
+        // Start dash if requested and off cooldown
+        if (inputs._dashRequested) {
+            const now = Date.now();
+            if (!player.lastDashAt || now - player.lastDashAt >= DASH_COOLDOWN_MS) {
+                const dir = player.lastMoveDirection || { x: 1, y: 0 };
+                player.isDashing = true;
+                player.dashRemainingMs = DASH_DURATION_MS;
+                player.lastDashAt = now;
+                // Optionally zero out normal velocity during dash
+                player.velocity = { x: 0, y: 0 };
+            }
+            inputs._dashRequested = false;
+        }
+
+        // Apply movement: dash takes precedence while active, otherwise normal move
+        if (player.isDashing && player.dashRemainingMs > 0) {
+            const movePerTick = DASH_SPEED_PER_MS * GAME_TICK_RATE;
+            const dir = player.lastMoveDirection || { x: 1, y: 0 };
+            player.position.x = Math.max(player.radius, Math.min(ARENA_WIDTH - player.radius, player.position.x + dir.x * movePerTick));
+            player.position.y = Math.max(player.radius, Math.min(ARENA_HEIGHT - player.radius, player.position.y + dir.y * movePerTick));
+            player.dashRemainingMs -= GAME_TICK_RATE;
+            if (player.dashRemainingMs <= 0) {
+                player.isDashing = false;
+                player.dashRemainingMs = 0;
+            }
+        } else {
+            player.position.x = Math.max(player.radius, Math.min(ARENA_WIDTH - player.radius, player.position.x + player.velocity.x));
+            player.position.y = Math.max(player.radius, Math.min(ARENA_HEIGHT - player.radius, player.position.y + player.velocity.y));
+        }
     }
 
     // Update enemies
@@ -195,8 +301,13 @@ function gameLoop() {
         proj.position.x += proj.velocity.x;
         proj.position.y += proj.velocity.y;
         proj.lifeSpan--;
+        if (proj.text) {
+            proj.angle = (proj.angle || 0) + (proj.rotationSpeed || 0);
+        }
         
         if (proj.position.x < 0 || proj.position.x > ARENA_WIDTH || proj.position.y < 0 || proj.position.y > ARENA_HEIGHT || proj.lifeSpan <= 0) {
+            const c = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+            if (c > 0) ownerActiveProjectileCounts.set(proj.ownerId, c - 1);
             return false;
         }
 
@@ -209,10 +320,31 @@ function gameLoop() {
                 if(players[proj.ownerId]) {
                     if (enemy.health <= 0) {
                         players[proj.ownerId].kills++;
+                        // Award XP in current subject if set; otherwise nothing for now
+                        const killer = players[proj.ownerId];
+                        if (killer) {
+                            const subj = killer.subject || null;
+                            if (subj) {
+                                const key = subj.toLowerCase();
+                                if (!killer.subjectXp) killer.subjectXp = {};
+                                killer.subjectXp[key] = Math.min(MAX_SUBJECT_XP, (killer.subjectXp[key] || 0) + 5);
+                            }
+                        }
+                        const deathPos = { x: enemy.position.x, y: enemy.position.y };
                         enemies.splice(i, 1);
+                        // Chance to drop an item (e.g., 60%)
+                        // Temporarily make drops always happen for testing
+                        const willDrop = true; // Math.random() < 0.6;
+                        if (willDrop) {
+                          spawnItemAt(deathPos);
+                        } else {
+                          console.log('[drop] No item dropped');
+                        }
                         setTimeout(() => spawnEnemy(`Bot ${Math.floor(Math.random() * 1000)}`), 3000);
                     }
                 }
+                const c2 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                if (c2 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c2 - 1);
                 return false; // projectile is gone
             }
         }
@@ -231,7 +363,12 @@ function gameLoop() {
                     if(players[proj.ownerId]) {
                        players[proj.ownerId].kills++;
                     }
+                    // Drop item on player death as well (for testing always drop)
+                    const deathPos = { x: player.position.x, y: player.position.y };
+                    spawnItemAt(deathPos);
                 }
+                const c3 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                if (c3 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c3 - 1);
                 return false; // projectile is gone
             }
         }
@@ -239,8 +376,34 @@ function gameLoop() {
         return true;
     });
 
+    // Players pick up items on collision
+    if (items.length > 0) {
+        const remainingItems = [];
+        for (const item of items) {
+            let picked = false;
+            for (const id in players) {
+                const player = players[id];
+                if (player.isDead) continue;
+                const dist = Math.hypot(item.position.x - player.position.x, item.position.y - player.position.y);
+                if (dist < item.radius + player.radius) {
+                    player.subject = item.kind;
+                    io.to(id).emit('pickup', { kind: item.kind });
+                    console.log(`[pickup] ${id} -> ${item.kind}`);
+                    picked = true;
+                    break;
+                }
+            }
+            if (!picked) remainingItems.push(item);
+        }
+        items = remainingItems;
+    }
 
-    io.emit('state', { players, enemies, projectiles });
+
+    // Throttle broadcast to ~30 fps to reduce bandwidth
+    if (!global.lastBroadcast || Date.now() - global.lastBroadcast >= 33) {
+        global.lastBroadcast = Date.now();
+        io.emit('state', { players, enemies, projectiles, items });
+    }
 }
 
 // --- Socket.IO Handling ---
@@ -250,14 +413,28 @@ io.on('connection', (socket) => {
 
     socket.on('input', (inputs) => {
         if (players[socket.id]) {
-            players[socket.id].inputs = inputs;
+            // Normalize input keys and special commands
+            const normalized = {
+                w: Boolean(inputs.w),
+                a: Boolean(inputs.a),
+                s: Boolean(inputs.s),
+                d: Boolean(inputs.d),
+                _dashRequested: Boolean(inputs._dashRequested)
+            };
+            players[socket.id].inputs = normalized;
         }
     });
 
     socket.on('shoot', (angle) => {
         const player = players[socket.id];
         if (player && !player.isDead) {
-            projectiles.push({
+            const now = Date.now();
+            const last = player.lastShotAt || 0;
+            if (now - last < SHOOT_COOLDOWN_MS) return;
+            const currentCount = ownerActiveProjectileCounts.get(socket.id) || 0;
+            if (currentCount >= MAX_ACTIVE_PROJECTILES_PER_PLAYER) return;
+            player.lastShotAt = now;
+            const base = {
                 id: `proj-${Math.random()}`,
                 ownerId: socket.id,
                 position: { ...player.position },
@@ -266,7 +443,22 @@ io.on('connection', (socket) => {
                 color: '#7FDBFF',
                 damage: PROJECTILE_DAMAGE,
                 lifeSpan: PROJECTILE_LIFESPAN
-            });
+            };
+            if (!player.subject) {
+                const word = TEXT_WORDS[Math.floor(Math.random() * TEXT_WORDS.length)];
+                projectiles.push({
+                    ...base,
+                    text: word,
+                    radius: 0, // text will set its own size
+                    color: '#FFFFFF',
+                    angle: 0,
+                    rotationSpeed: 0.06,
+                    fontSize: 20
+                });
+            } else {
+                projectiles.push(base);
+            }
+            ownerActiveProjectileCounts.set(socket.id, currentCount + 1);
         }
     });
 

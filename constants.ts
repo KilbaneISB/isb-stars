@@ -19,3 +19,18 @@ export const RESPAWN_TIME_SECONDS = 5;
 
 export const NUM_ENEMIES = 15;
 export const ENEMY_AI_CHANGE_INTERVAL = 120; // frames
+
+export const SUBJECTS: Array<{ key: string; label: string }> = [
+  { key: 'pe', label: 'P.E.' },
+  { key: 'english', label: 'English' },
+  { key: 'design', label: 'Design' },
+  { key: 'coding', label: 'Coding' },
+  { key: 'physics', label: 'Physics' },
+  { key: 'chemistry', label: 'Chemistry' },
+  { key: 'biology', label: 'Biology' },
+  { key: 'math', label: 'Math' },
+  { key: 'art', label: 'Art' },
+  { key: 'drama', label: 'Drama' },
+];
+
+export const MAX_SUBJECT_XP = 100;

@@ -74,4 +74,8 @@ public/
     alice.png
     bob.jpg
     carol.webp
+  items/
+    math.png
+    physics.png
+    english.png
 ```

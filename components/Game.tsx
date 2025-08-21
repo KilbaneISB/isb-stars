@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { Player, Enemy, Projectile, Vector2D } from '../types';
+import { Player, Enemy, Projectile, Vector2D, Item } from '../types';
 import { ARENA_WIDTH, ARENA_HEIGHT } from '../constants';
 import Hud from './Hud';
 
@@ -9,16 +9,17 @@ interface GameState {
   players: Record<string, Player>;
   enemies: Enemy[];
   projectiles: Projectile[];
+  items: Item[];
 }
 
 const Game: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const socketRef = useRef<Socket | null>(null);
   const animationFrameIdRef = useRef<number>(0);
-  const gameStateRef = useRef<GameState>({ players: {}, enemies: [], projectiles: [] });
+  const gameStateRef = useRef<GameState>({ players: {}, enemies: [], projectiles: [], items: [] });
   const clientIdRef = useRef<string>('');
 
-  const [gameState, setGameState] = useState<GameState>({ players: {}, enemies: [], projectiles: [] });
+  const [gameState, setGameState] = useState<GameState>({ players: {}, enemies: [], projectiles: [], items: [] });
   const [clientId, setClientId] = useState<string>('');
   const [isConnected, setIsConnected] = useState(false);
 
@@ -57,7 +58,14 @@ const Game: React.FC = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const handleKeyDown = (e: KeyboardEvent) => { keysPressedRef.current[e.key.toLowerCase()] = true; };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      keysPressedRef.current[key] = true;
+      if (e.code === 'Space') {
+        // Edge trigger a dash request
+        socket.emit('input', { ...keysPressedRef.current, _dashRequested: true });
+      }
+    };
     const handleKeyUp = (e: KeyboardEvent) => { keysPressedRef.current[e.key.toLowerCase()] = false; };
     const handleMouseMove = (e: MouseEvent) => {
         const rect = canvas.getBoundingClientRect();
@@ -78,9 +86,7 @@ const Game: React.FC = () => {
 
     // Game loop for sending inputs and drawing
     const gameLoop = () => {
-      if (socket.connected) {
-        socket.emit('input', keysPressedRef.current);
-      }
+      if (socket.connected) socket.emit('input', keysPressedRef.current);
       draw();
       animationFrameIdRef.current = requestAnimationFrame(gameLoop);
     };
@@ -181,6 +187,37 @@ const Game: React.FC = () => {
           return;
         }
 
+        // Text projectile rendering
+        if ((obj as Projectile).text) {
+          const proj = obj as Projectile;
+          const angle = proj.angle || 0;
+          const fontSize = (proj.fontSize || 20);
+          ctx.save();
+          ctx.translate(proj.position.x, proj.position.y);
+          ctx.rotate(angle);
+          ctx.font = `${fontSize}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const text = proj.text || '';
+          // background
+          const metrics = ctx.measureText(text);
+          const paddingX = 10;
+          const paddingY = 6;
+          const w = (metrics.width || text.length * fontSize * 0.6) + paddingX * 2;
+          const h = fontSize + paddingY * 2;
+          ctx.fillStyle = 'rgba(0,0,0,0.55)';
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+
+          // text
+          ctx.fillStyle = '#F0F9FF';
+          ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+          ctx.lineWidth = 3;
+          ctx.strokeText(text, 0, 0);
+          ctx.fillText(text, 0, 0);
+          ctx.restore();
+          return;
+        }
+
         // Default circle for enemies and projectiles
         ctx.beginPath();
         ctx.arc(obj.position.x, obj.position.y, obj.radius, 0, Math.PI * 2);
@@ -206,10 +243,60 @@ const Game: React.FC = () => {
     };
     
     const drawName = (obj: Player | Enemy) => {
-      ctx.fillStyle = obj.id === clientId ? '#00FFFF' : '#FFF';
+      const isSelf = obj.id === clientId;
+      const baseName = isSelf ? 'You' : obj.name;
+      const displayName = isSelf ? baseName : `ดรู ${baseName}`;
+      ctx.fillStyle = isSelf ? '#00FFFF' : '#FFF';
       ctx.font = '12px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(obj.id === clientId ? 'You' : obj.name, obj.position.x, obj.position.y + obj.radius + 15);
+      ctx.fillText(displayName, obj.position.x, obj.position.y + obj.radius + 15);
+    };
+
+    const drawDashCooldown = (p: Player) => {
+      const cooldownTotal = 5000;
+      const last = (p as any).lastDashAt || 0;
+      // Estimate server time progression by assuming client and server clocks are close
+      const elapsed = Date.now() - last;
+      const remaining = Math.max(0, cooldownTotal - elapsed);
+      if (remaining <= 0) return;
+      const pct = 1 - (remaining / cooldownTotal);
+      // Bar under the name
+      const width = p.radius * 2;
+      const height = 4;
+      const x = p.position.x - p.radius;
+      const y = p.position.y + p.radius + 20;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(x, y, width, height);
+      ctx.fillStyle = '#FDE047'; // yellow-300
+      ctx.fillRect(x, y, width * pct, height);
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x, y, width, height);
+    };
+
+    const drawItem = (item: Item) => {
+      if (item.sprite) {
+        const img = getImage(item.sprite);
+        const size = item.radius * 2;
+        const x = item.position.x - item.radius;
+        const y = item.position.y - item.radius;
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x, y, size, size);
+          return;
+        }
+      }
+      // fallback: simple square/diamond
+      ctx.fillStyle = '#F59E0B';
+      ctx.beginPath();
+      ctx.moveTo(item.position.x, item.position.y - item.radius);
+      ctx.lineTo(item.position.x + item.radius, item.position.y);
+      ctx.lineTo(item.position.x, item.position.y + item.radius);
+      ctx.lineTo(item.position.x - item.radius, item.position.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
     };
 
     try {
@@ -218,6 +305,7 @@ const Game: React.FC = () => {
           drawObject(p);
           drawHealthBar(p);
           drawName(p);
+          drawDashCooldown(p);
       });
       gs.enemies.forEach(e => {
           drawObject(e);
@@ -225,6 +313,11 @@ const Game: React.FC = () => {
           drawName(e);
       });
       gs.projectiles.forEach(drawObject);
+      (gs.items || []).forEach(it => {
+        // temp debug
+        // console.log('draw item', it);
+        drawItem(it);
+      });
     } catch (err) {
       console.error('draw error:', err, { player, gs });
     }
@@ -258,6 +351,8 @@ const Game: React.FC = () => {
           isDead={currentPlayer.isDead || false}
           respawnTimer={Math.ceil((currentPlayer.respawnTimer || 0) / 1000)}
           kills={currentPlayer.kills}
+          subject={currentPlayer.subject}
+          subjectXp={currentPlayer.subjectXp}
         />
       ) : (
         <div className="absolute inset-0 flex items-center justify-center text-2xl animate-pulse text-cyan-300">
