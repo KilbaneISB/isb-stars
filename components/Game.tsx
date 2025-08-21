@@ -27,6 +27,7 @@ const Game: React.FC = () => {
   const mousePositionRef = useRef<Vector2D>({ x: 0, y: 0 });
   const cameraRef = useRef<Vector2D>({ x: 0, y: 0 });
   const imageCacheRef = useRef<Record<string, HTMLImageElement>>({});
+  const mouseDownRef = useRef<boolean>(false);
 
   useEffect(() => {
     // Connect to the server
@@ -61,6 +62,9 @@ const Game: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
       keysPressedRef.current[key] = true;
+      if (key === 'q') {
+        socket.emit('cycleSubject');
+      }
       if (e.code === 'Space') {
         // Edge trigger a dash request
         socket.emit('input', { ...keysPressedRef.current, _dashRequested: true });
@@ -77,16 +81,30 @@ const Game: React.FC = () => {
             mousePositionRef.current.x - window.innerWidth / 2
         );
         socket.emit('shoot', angle);
+        mouseDownRef.current = true;
+    };
+    const handleMouseUp = (e: MouseEvent) => {
+        mouseDownRef.current = false;
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     canvas.addEventListener('mousemove', handleMouseMove);
     canvas.addEventListener('mousedown', handleMouseDown);
+    canvas.addEventListener('mouseup', handleMouseUp);
 
     // Game loop for sending inputs and drawing
     const gameLoop = () => {
-      if (socket.connected) socket.emit('input', keysPressedRef.current);
+      if (socket.connected) {
+        socket.emit('input', keysPressedRef.current);
+        if (mouseDownRef.current) {
+          const angleWhileHeld = Math.atan2(
+            mousePositionRef.current.y - window.innerHeight / 2,
+            mousePositionRef.current.x - window.innerWidth / 2
+          );
+          socket.emit('shoot', angleWhileHeld);
+        }
+      }
       draw();
       animationFrameIdRef.current = requestAnimationFrame(gameLoop);
     };
@@ -99,6 +117,7 @@ const Game: React.FC = () => {
       window.removeEventListener('keyup', handleKeyUp);
       canvas.removeEventListener('mousemove', handleMouseMove);
       canvas.removeEventListener('mousedown', handleMouseDown);
+      canvas.removeEventListener('mouseup', handleMouseUp);
     };
   }, []);
 
@@ -209,7 +228,7 @@ const Game: React.FC = () => {
           ctx.fillRect(-w / 2, -h / 2, w, h);
 
           // text
-          ctx.fillStyle = '#F0F9FF';
+          ctx.fillStyle = (proj as any).color || '#F0F9FF';
           ctx.strokeStyle = 'rgba(0,0,0,0.75)';
           ctx.lineWidth = 3;
           ctx.strokeText(text, 0, 0);

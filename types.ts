@@ -27,6 +27,7 @@ export interface Player extends GameObject {
   lastMoveDirection?: Vector2D;
   lastShotAt?: number;
   subjectXp?: Record<string, number>;
+  codingLaneIdx?: number;
 }
 
 export interface Enemy extends GameObject {
@@ -47,6 +48,32 @@ export interface Projectile extends GameObject {
   angle?: number; // radians
   rotationSpeed?: number; // radians per tick
   fontSize?: number; // px
+  // Subject-specific behavior
+  behavior?: 'orbit' | 'hazard' | 'splitter' | 'tape';
+  anchorOwnerId?: string; // who to orbit
+  orbitRadius?: number;
+  orbitAngularSpeed?: number; // radians per tick
+  // Hazard fields (for Chemistry)
+  shrinkPerTick?: number;
+  damagePerTick?: number;
+  // Splitter fields (for Design)
+  splitAtDistance?: number;
+  distanceTraveled?: number;
+  hasSplit?: boolean;
+  originalDirX?: number;
+  originalDirY?: number;
+  // Tape measure fields (for Design alt)
+  anchorOwnerId?: string;
+  dirX?: number;
+  dirY?: number;
+  length?: number;
+  maxLength?: number;
+  growPerTick?: number;
+  width?: number;
+  tipLength?: number;
+  bodyColor?: string;
+  tipColor?: string;
+  damagePerTick?: number;
 }
 
 export interface Item {

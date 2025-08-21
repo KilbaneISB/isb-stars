@@ -334,20 +334,101 @@ function gameLoop() {
 
     // Update projectiles & check collisions
     projectiles = projectiles.filter(proj => {
-        proj.position.x += proj.velocity.x;
-        proj.position.y += proj.velocity.y;
+        if (proj.behavior === 'orbit' && proj.anchorOwnerId && players[proj.anchorOwnerId]) {
+            const anchor = players[proj.anchorOwnerId];
+            proj.angle = (proj.angle || 0) + (proj.orbitAngularSpeed || 0);
+            const r = proj.orbitRadius || 40;
+            proj.position.x = anchor.position.x + Math.cos(proj.angle) * r;
+            proj.position.y = anchor.position.y + Math.sin(proj.angle) * r;
+        } else if (proj.behavior === 'tape' && proj.anchorOwnerId && players[proj.anchorOwnerId]) {
+            const anchor = players[proj.anchorOwnerId];
+            proj.position = { x: anchor.position.x, y: anchor.position.y };
+            // grow length up to max
+            proj.length = Math.min(proj.maxLength || 150, (proj.length || 0) + (proj.growPerTick || 10));
+        } else {
+            proj.position.x += proj.velocity.x;
+            proj.position.y += proj.velocity.y;
+            // Track distance for splitters (Design)
+            if (proj.behavior === 'splitter') {
+                const step = Math.hypot(proj.velocity.x, proj.velocity.y);
+                proj.distanceTraveled = (proj.distanceTraveled || 0) + step;
+            }
+        }
         proj.lifeSpan--;
+        if (proj.behavior === 'hazard') {
+            // Shrink and damage nearby enemies per tick
+            proj.radius = Math.max(4, proj.radius - (proj.shrinkPerTick || 0));
+            enemies.forEach(enemy => {
+                const dist = Math.hypot(proj.position.x - enemy.position.x, proj.position.y - enemy.position.y);
+                if (dist < proj.radius + enemy.radius) {
+                    enemy.health -= (proj.damagePerTick || 0);
+                }
+            });
+        }
         if (proj.text) {
             proj.angle = (proj.angle || 0) + (proj.rotationSpeed || 0);
         }
-        
-        if (proj.position.x < 0 || proj.position.x > ARENA_WIDTH || proj.position.y < 0 || proj.position.y > ARENA_HEIGHT || proj.lifeSpan <= 0) {
+
+        // Bullet-vs-bullet: regular projectiles die on contact with a Design splitter or Design tape body; splitter/tape persist
+        if (proj.behavior !== 'hazard' && proj.behavior !== 'splitter') {
+            for (let k = 0; k < projectiles.length; k++) {
+                const other = projectiles[k];
+                if (other === proj) continue;
+                if (other.behavior === 'splitter') {
+                    const d = Math.hypot(proj.position.x - other.position.x, proj.position.y - other.position.y);
+                    if (d < (proj.radius) + (other.radius || 0)) {
+                        const cX = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                        if (cX > 0) ownerActiveProjectileCounts.set(proj.ownerId, cX - 1);
+                        return false; // destroyed by splitter
+                    }
+                } else if (other.behavior === 'tape') {
+                    // Check if proj intersects the yellow tape body rectangle
+                    const len = other.length || 0;
+                    const width = other.width || 10;
+                    const sx = other.dirX || 1, sy = other.dirY || 0;
+                    const px = proj.position.x - other.position.x;
+                    const py = proj.position.y - other.position.y;
+                    // project point onto tape axis
+                    const u = (px * sx + py * sy);
+                    const v = Math.abs(px * (-sy) + py * sx);
+                    if (u >= 0 && u <= Math.max(0, len - (other.tipLength || 20)) && v <= width) {
+                        const cX = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                        if (cX > 0) ownerActiveProjectileCounts.set(proj.ownerId, cX - 1);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        const isOOB = (proj.position.x < 0 || proj.position.x > ARENA_WIDTH || proj.position.y < 0 || proj.position.y > ARENA_HEIGHT);
+        if (isOOB || proj.lifeSpan <= 0) {
+            // If Design splitter reaches end or goes OOB, split instead of simple removal
+            if (proj.behavior === 'splitter' && !proj.hasSplit) {
+                const dir = { x: proj.originalDirX || 1, y: proj.originalDirY || 0 };
+                const perp1 = { x: -dir.y, y: dir.x };
+                const perp2 = { x: dir.y, y: -dir.x };
+                const speed = Math.hypot(proj.velocity.x, proj.velocity.y) || PROJECTILE_SPEED;
+                const makeSplit = (perp) => ({
+                    id: `proj-${Math.random()}`,
+                    ownerId: proj.ownerId,
+                    position: { x: proj.position.x, y: proj.position.y },
+                    velocity: { x: perp.x * speed, y: perp.y * speed },
+                    radius: proj.radius,
+                    color: proj.color,
+                    damage: proj.damage,
+                    lifeSpan: 90
+                });
+                projectiles.push(makeSplit(perp1));
+                projectiles.push(makeSplit(perp2));
+                proj.hasSplit = true;
+            }
+            // If tape ends, just remove
             const c = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
             if (c > 0) ownerActiveProjectileCounts.set(proj.ownerId, c - 1);
             return false;
         }
 
-        // Check enemy hits
+        // Check enemy hits (skip removal for hazards)
         for(let i = enemies.length - 1; i >= 0; i--) {
             const enemy = enemies[i];
             const dist = Math.hypot(proj.position.x - enemy.position.x, proj.position.y - enemy.position.y);
@@ -379,9 +460,34 @@ function gameLoop() {
                         setTimeout(() => spawnEnemy(`Bot ${Math.floor(Math.random() * 1000)}`), 3000);
                     }
                 }
+                // If Design splitter hits, spawn perpendicular children and don't remove immediate children here
+                if (proj.behavior === 'splitter' && !proj.hasSplit) {
+                  const dir = { x: proj.originalDirX || 1, y: proj.originalDirY || 0 };
+                  const perp1 = { x: -dir.y, y: dir.x };
+                  const perp2 = { x: dir.y, y: -dir.x };
+                  const speed = Math.hypot(proj.velocity.x, proj.velocity.y) || PROJECTILE_SPEED;
+                  const makeSplit = (perp) => ({
+                      id: `proj-${Math.random()}`,
+                      ownerId: proj.ownerId,
+                      position: { x: proj.position.x, y: proj.position.y },
+                      velocity: { x: perp.x * speed, y: perp.y * speed },
+                      radius: proj.radius,
+                      color: proj.color,
+                      damage: proj.damage,
+                      lifeSpan: 90
+                  });
+                  projectiles.push(makeSplit(perp1));
+                  projectiles.push(makeSplit(perp2));
+                  proj.hasSplit = true;
+                }
                 const c2 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
                 if (c2 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c2 - 1);
-                return false; // projectile is gone
+                if (proj.behavior !== 'hazard') {
+                  const c2 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                  if (c2 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c2 - 1);
+                  return false; // projectile is gone
+                }
+                // For hazards, continue existing
             }
         }
         
@@ -403,9 +509,31 @@ function gameLoop() {
                     const deathPos = { x: player.position.x, y: player.position.y };
                     spawnItemAt(deathPos);
                 }
-                const c3 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
-                if (c3 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c3 - 1);
-                return false; // projectile is gone
+                if (proj.behavior === 'splitter' && !proj.hasSplit) {
+                  const dir = { x: proj.originalDirX || 1, y: proj.originalDirY || 0 };
+                  const perp1 = { x: -dir.y, y: dir.x };
+                  const perp2 = { x: dir.y, y: -dir.x };
+                  const speed = Math.hypot(proj.velocity.x, proj.velocity.y) || PROJECTILE_SPEED;
+                  const makeSplit = (perp) => ({
+                      id: `proj-${Math.random()}`,
+                      ownerId: proj.ownerId,
+                      position: { x: proj.position.x, y: proj.position.y },
+                      velocity: { x: perp.x * speed, y: perp.y * speed },
+                      radius: proj.radius,
+                      color: proj.color,
+                      damage: proj.damage,
+                      lifeSpan: 90
+                  });
+                  projectiles.push(makeSplit(perp1));
+                  projectiles.push(makeSplit(perp2));
+                  proj.hasSplit = true;
+                }
+                if (proj.behavior !== 'hazard') {
+                  const c3 = ownerActiveProjectileCounts.get(proj.ownerId) || 0;
+                  if (c3 > 0) ownerActiveProjectileCounts.set(proj.ownerId, c3 - 1);
+                  return false; // projectile is gone
+                }
+                // hazards persist
             }
         }
 
@@ -468,9 +596,17 @@ io.on('connection', (socket) => {
         if (player && !player.isDead) {
             const now = Date.now();
             const last = player.lastShotAt || 0;
-            if (now - last < SHOOT_COOLDOWN_MS) return;
+            const subjKey = normalizeSubjectKey(player.subject || '');
+            const subjectCooldown = subjKey === 'coding' ? 60 : (subjKey === 'physics' ? 2500 : SHOOT_COOLDOWN_MS);
+            // For Physics: allow re-cast early if all orbiting bullets are gone
+            let hasActiveOrbiters = false;
+            if (subjKey === 'physics') {
+                hasActiveOrbiters = projectiles.some(p => p.behavior === 'orbit' && p.anchorOwnerId === socket.id);
+            }
+            if (now - last < subjectCooldown && (subjKey !== 'physics' || hasActiveOrbiters)) return;
             const currentCount = ownerActiveProjectileCounts.get(socket.id) || 0;
-            if (currentCount >= MAX_ACTIVE_PROJECTILES_PER_PLAYER) return;
+            const capacityLeft = Math.max(0, MAX_ACTIVE_PROJECTILES_PER_PLAYER - currentCount);
+            if (capacityLeft <= 0) return;
             player.lastShotAt = now;
             const base = {
                 id: `proj-${Math.random()}`,
@@ -482,9 +618,11 @@ io.on('connection', (socket) => {
                 damage: PROJECTILE_DAMAGE,
                 lifeSpan: PROJECTILE_LIFESPAN
             };
+            let spawnedCount = 0;
             if (!player.subject) {
                 const word = TEXT_WORDS[Math.floor(Math.random() * TEXT_WORDS.length)];
-                projectiles.push({
+                if (capacityLeft >= 1) {
+                  projectiles.push({
                     ...base,
                     text: word,
                     radius: 0, // text will set its own size
@@ -492,17 +630,159 @@ io.on('connection', (socket) => {
                     angle: 0,
                     rotationSpeed: 0.06,
                     fontSize: 20
-                });
+                  });
+                  spawnedCount += 1;
+                }
+            } else if (normalizeSubjectKey(player.subject) === 'coding') {
+                // Digital stream: fixed lanes with staggered emission
+                const forward = { x: Math.cos(angle), y: Math.sin(angle) };
+                const perp = { x: -forward.y, y: forward.x };
+                const lanes = 5;
+                const spacing = 10; // lateral spacing between lanes
+                const laneSpeed = PROJECTILE_SPEED * 1.2;
+                if (typeof player.codingLaneIdx !== 'number') player.codingLaneIdx = 0;
+                // Emit one per shot for a continuous stream; jitter within the lane
+                const perShot = Math.min(capacityLeft, 1);
+                for (let i = 0; i < perShot; i++) {
+                  const lane = (player.codingLaneIdx + i) % lanes;
+                  let lateral = (lane - (lanes - 1) / 2) * spacing;
+                  lateral += (Math.random() * 2 - 1) * 2; // +/-2px lane jitter
+                  const forwardOffset = 6 + Math.random() * 10; // staggered start offset
+                  const pos = {
+                    x: player.position.x + perp.x * lateral + forward.x * forwardOffset,
+                    y: player.position.y + perp.y * lateral + forward.y * forwardOffset,
+                  };
+                  const bit = Math.random() < 0.5 ? '0' : '1';
+                  const angleJitter = (Math.random() * 0.1 - 0.05); // small ± jitter
+                  const vx = Math.cos(angle + angleJitter);
+                  const vy = Math.sin(angle + angleJitter);
+                  const speedJitter = laneSpeed * (0.95 + Math.random() * 0.1);
+                  projectiles.push({
+                    ...base,
+                    position: pos,
+                    velocity: { x: vx * speedJitter, y: vy * speedJitter },
+                    radius: 0,
+                    color: '#32CD32',
+                    text: bit,
+                    fontSize: 16,
+                    angle: 0,
+                    rotationSpeed: 0,
+                    damage: 2.25,
+                    lifeSpan: 45
+                  });
+                  spawnedCount += 1;
+                }
+                player.codingLaneIdx = (player.codingLaneIdx + perShot) % lanes;
+            } else if (normalizeSubjectKey(player.subject) === 'physics') {
+                // Multiple rings farther out, mixed sizes/damage, slight speed variance, alternating directions
+                const rings = [
+                    { count: 4, radius: 70,  speed: 0.11, dir: 1 },
+                    { count: 5, radius: 100, speed: 0.08, dir: -1 },
+                    { count: 6, radius: 130, speed: 0.06, dir: 1 },
+                ];
+                const offset = Math.random() * Math.PI * 2;
+                for (const ring of rings) {
+                    for (let i = 0; i < ring.count; i++) {
+                        if (spawnedCount >= capacityLeft) break;
+                        const theta = offset + (i / ring.count) * Math.PI * 2 + (Math.random() * 0.15 - 0.075);
+                        // Size/damage mix
+                        const roll = Math.random();
+                        let rad = 5;
+                        let dmg = 5;
+                        if (roll < 0.2) {       // 20% big
+                            rad = 9 + Math.random() * 2;   // 9-11
+                            dmg = 9;                        // higher damage
+                        } else if (roll < 0.7) { // 50% normal
+                            rad = 5 + Math.random() * 1.5; // 5-6.5
+                            dmg = 6;
+                        } else {                // 30% small
+                            rad = 3 + Math.random() * 1.5; // 3-4.5
+                            dmg = 4;
+                        }
+                        const speedVar = ring.speed * (0.9 + Math.random() * 0.2) * ring.dir;
+                        projectiles.push({
+                            ...base,
+                            position: { x: player.position.x + Math.cos(theta) * ring.radius, y: player.position.y + Math.sin(theta) * ring.radius },
+                            velocity: { x: 0, y: 0 },
+                            radius: rad,
+                            color: '#93C5FD',
+                            damage: dmg,
+                            lifeSpan: 210,
+                            behavior: 'orbit',
+                            anchorOwnerId: socket.id,
+                            orbitRadius: ring.radius,
+                            angle: theta,
+                            orbitAngularSpeed: speedVar
+                        });
+                        spawnedCount += 1;
+                    }
+                }
+            } else if (normalizeSubjectKey(player.subject) === 'design') {
+                // Tape measure: anchored to player, extends outward. Tip (grey) damages, body (yellow) destroys bullets.
+                if (capacityLeft >= 1) {
+                  const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+                  projectiles.push({
+                    ...base,
+                    position: { x: player.position.x, y: player.position.y },
+                    velocity: { x: 0, y: 0 },
+                    radius: 0,
+                    color: '#FDE68A',
+                    damage: 0,
+                    lifeSpan: 90,
+                    behavior: 'tape',
+                    anchorOwnerId: socket.id,
+                    dirX: dir.x,
+                    dirY: dir.y,
+                    length: 0,
+                    maxLength: 200,
+                    growPerTick: 16,
+                    width: 10,
+                    tipLength: 22,
+                    bodyColor: '#FACC15', // yellow
+                    tipColor: '#9CA3AF',  // gray
+                    damagePerTick: 2
+                  });
+                  spawnedCount += 1;
+                }
+            } else if (normalizeSubjectKey(player.subject) === 'chemistry') {
+                if (capacityLeft >= 1) {
+                  projectiles.push({
+                    ...base,
+                    velocity: { x: 0, y: 0 },
+                    radius: 40,
+                    color: '#F59E0B',
+                    damage: 0,
+                    damagePerTick: 1,
+                    lifeSpan: 265,
+                    behavior: 'hazard',
+                    shrinkPerTick: 0.15
+                  });
+                  spawnedCount += 1;
+                }
             } else {
-                projectiles.push(base);
+                if (capacityLeft >= 1) {
+                  projectiles.push(base);
+                  spawnedCount += 1;
+                }
             }
-            ownerActiveProjectileCounts.set(socket.id, currentCount + 1);
+            if (spawnedCount > 0) ownerActiveProjectileCounts.set(socket.id, currentCount + spawnedCount);
         }
     });
 
     socket.on('disconnect', () => {
         console.log(`Player disconnected: ${socket.id}`);
         delete players[socket.id];
+    });
+
+    socket.on('cycleSubject', () => {
+        const p = players[socket.id];
+        if (!p) return;
+        const keys = SUBJECTS.map(s => s.key);
+        const cur = normalizeSubjectKey(p.subject || '');
+        const idx = Math.max(0, keys.indexOf(cur));
+        const next = keys[(idx + 1) % keys.length];
+        p.subject = next;
+        console.log(`[cycle] ${socket.id} -> ${next}`);
     });
 });
 
