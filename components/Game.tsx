@@ -316,10 +316,11 @@ const Game: React.FC = () => {
           return;
         }
 
-        // Sprite projectile rendering (e.g., English book)
+        // Sprite projectile rendering (e.g., English book, P.E. ball)
         if ((obj as any).sprite) {
           const p: any = obj as any;
           const img = getImage(p.sprite);
+          // For P.E. gravity arc we don't use z-scaling; render at fixed size
           const size = Math.max(12, (obj.radius || 8) * 2);
           if (img.complete && img.naturalWidth > 0) {
             ctx.drawImage(img, obj.position.x - size / 2, obj.position.y - size / 2, size, size);

@@ -137,7 +137,7 @@ const SHOOT_COOLDOWN_MS = 200; // limit shots per player
 const MAX_ACTIVE_PROJECTILES_PER_PLAYER = 25; // cap per owner
 const DASH_DISTANCE = 200; // total distance covered during dash
 const DASH_DURATION_MS = 220; // duration of dash
-const DASH_COOLDOWN_MS = 3000; // cooldown between dashes
+const DASH_COOLDOWN_MS = 3000; // base cooldown between dashes
 const DASH_SPEED_PER_MS = DASH_DISTANCE / DASH_DURATION_MS;
 // English book attach constants
 const ENGLISH_BOOK_SLOW_PER = 0.05; // 5% per attached book
@@ -326,7 +326,9 @@ function gameLoop() {
         // Start dash if requested and off cooldown
         if (player.pendingDash) {
             const now = Date.now();
-            if (!player.lastDashAt || now - player.lastDashAt >= DASH_COOLDOWN_MS) {
+            const subjKey = normalizeSubjectKey(player.subject || '');
+            const dashCd = subjKey === 'pe' ? Math.floor(DASH_COOLDOWN_MS / 2) : DASH_COOLDOWN_MS;
+            if (!player.lastDashAt || now - player.lastDashAt >= dashCd) {
                 // Prefer last non-zero move direction; fallback to aim; default right
                 let dir = player.lastMoveDirection;
                 if (!dir || (dir.x === 0 && dir.y === 0)) {
@@ -532,6 +534,10 @@ function gameLoop() {
             if (proj.behavior === 'splitter') {
                 const step = Math.hypot(proj.velocity.x, proj.velocity.y);
                 proj.distanceTraveled = (proj.distanceTraveled || 0) + step;
+            }
+            // Gravity for P.E.: accelerate downward in screen space (positive y)
+            if (typeof proj.gravity === 'number') {
+                proj.velocity.y += proj.gravity;
             }
         }
         proj.lifeSpan--;
@@ -799,8 +805,10 @@ function gameLoop() {
             const p = players[id];
             const last = p.lastDashAt || 0;
             const elapsed = Date.now() - last;
-            const remaining = Math.max(0, DASH_COOLDOWN_MS - elapsed);
-            playersForClient[id] = { ...p, dashCooldownMs: remaining, dashCooldownTotalMs: DASH_COOLDOWN_MS };
+            const subjKey = normalizeSubjectKey(p.subject || '');
+            const dashTotal = subjKey === 'pe' ? Math.floor(DASH_COOLDOWN_MS / 2) : DASH_COOLDOWN_MS;
+            const remaining = Math.max(0, dashTotal - elapsed);
+            playersForClient[id] = { ...p, dashCooldownMs: remaining, dashCooldownTotalMs: dashTotal };
         }
         io.emit('state', { players: playersForClient, enemies, projectiles, items });
     }
@@ -826,6 +834,8 @@ io.on('connection', (socket) => {
             if (typeof inputs._aimDx === 'number' && typeof inputs._aimDy === 'number') {
                 const angle = Math.atan2(inputs._aimDy, inputs._aimDx);
                 players[socket.id].lastAimAngle = angle;
+                // Track magnitude to scale certain abilities (e.g., P.E. throw distance)
+                players[socket.id].lastAimMagnitude = Math.hypot(inputs._aimDx, inputs._aimDy);
             }
             // Edge-triggered dash: queue pending dash this tick
             if (inputs._dashRequested) {
@@ -1102,6 +1112,25 @@ io.on('connection', (socket) => {
                     sprite: '/items/english.png',
                     damage: 2,
                     lifeSpan: 90
+                  });
+                  spawnedCount += 1;
+                }
+            } else if (normalizeSubjectKey(player.subject) === 'pe') {
+                if (capacityLeft >= 1) {
+                  // Axe-like arc: velocity set from aim; apply constant gravity downward (positive y)
+                  const aimMag = Math.max(100, Math.min(600, player.lastAimMagnitude || 300));
+                  const speed = PROJECTILE_SPEED * (0.8 + (aimMag - 100) / 500 * 0.8); // 0.8x .. 1.6x
+                  const vx = Math.cos(angle) * speed;
+                  const vy = Math.sin(angle) * speed - 6; // give it initial lift
+                  projectiles.push({
+                    ...base,
+                    velocity: { x: vx, y: vy },
+                    radius: 16,
+                    color: '#F59E0B',
+                    sprite: '/items/pe.png',
+                    damage: 12,
+                    lifeSpan: 220,
+                    gravity: 0.4 // pulls y down each tick
                   });
                   spawnedCount += 1;
                 }

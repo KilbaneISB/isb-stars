@@ -32,6 +32,7 @@ export interface Player extends GameObject {
   codingLaneIdx?: number;
   pendingDash?: boolean;
   lastAimAngle?: number;
+  lastAimMagnitude?: number;
   // Status effects
   statusSlowLevel?: number; // 0..1 fraction; applied to movement and decays over time
   attachedBooks?: AttachedBook[];
@@ -96,6 +97,10 @@ export interface Projectile extends GameObject {
   slowFactorOwner?: number;
   slowFactorTargets?: number;
   tickDamage?: number;
+  // Ballistic fields (for P.E.)
+  z?: number; // vertical height for lob visuals
+  vz?: number; // vertical velocity
+  gravity?: number; // gravity per tick
 }
 
 export interface AttachedBook {
