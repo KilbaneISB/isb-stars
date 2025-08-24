@@ -24,10 +24,22 @@ export interface Player extends GameObject {
   lastDashAt?: number;
   isDashing?: boolean;
   dashRemainingMs?: number;
+  dashCooldownMs?: number;
+  dashCooldownTotalMs?: number;
   lastMoveDirection?: Vector2D;
   lastShotAt?: number;
   subjectXp?: Record<string, number>;
   codingLaneIdx?: number;
+  pendingDash?: boolean;
+  lastAimAngle?: number;
+  // Status effects
+  statusSlowLevel?: number; // 0..1 fraction; applied to movement and decays over time
+  attachedBooks?: AttachedBook[];
+  // Math charge state
+  mathChargingStart?: number;
+  mathEquation?: string;
+  mathEquationProgress?: number; // 0..1 while charging
+  mathChargeMs?: number;
 }
 
 export interface Enemy extends GameObject {
@@ -37,20 +49,24 @@ export interface Enemy extends GameObject {
   // For simple AI
   moveTarget: Vector2D | null;
   moveTimer: number;
+  // Status effects
+  statusSlowLevel?: number; // 0..1 fraction
+  attachedBooks?: AttachedBook[];
 }
 
 export interface Projectile extends GameObject {
   ownerId: string; // To know who shot it
   damage: number;
   lifeSpan: number;
+  sprite?: string; // optional sprite for image-based projectiles
   // Optional text projectile fields (when subject is None)
   text?: string;
   angle?: number; // radians
   rotationSpeed?: number; // radians per tick
   fontSize?: number; // px
   // Subject-specific behavior
-  behavior?: 'orbit' | 'hazard' | 'splitter' | 'tape';
-  anchorOwnerId?: string; // who to orbit
+  behavior?: 'orbit' | 'hazard' | 'splitter' | 'tape' | 'cone';
+  anchorOwnerId?: string; // who to orbit / anchor
   orbitRadius?: number;
   orbitAngularSpeed?: number; // radians per tick
   // Hazard fields (for Chemistry)
@@ -63,7 +79,6 @@ export interface Projectile extends GameObject {
   originalDirX?: number;
   originalDirY?: number;
   // Tape measure fields (for Design alt)
-  anchorOwnerId?: string;
   dirX?: number;
   dirY?: number;
   length?: number;
@@ -73,7 +88,22 @@ export interface Projectile extends GameObject {
   tipLength?: number;
   bodyColor?: string;
   tipColor?: string;
-  damagePerTick?: number;
+  tipDamagePerTick?: number;
+  bodyDamagePerTick?: number;
+  // Drama cone fields
+  angleWidth?: number;
+  range?: number;
+  slowFactorOwner?: number;
+  slowFactorTargets?: number;
+  tickDamage?: number;
+}
+
+export interface AttachedBook {
+  expiresAt: number; // ms epoch
+  angle: number; // radians around target center
+  distance: number; // px from center
+  durationMs?: number; // used by client to compute shrink
+  sprite?: string; // optional sprite to render
 }
 
 export interface Item {

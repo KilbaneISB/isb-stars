@@ -137,8 +137,26 @@ const SHOOT_COOLDOWN_MS = 200; // limit shots per player
 const MAX_ACTIVE_PROJECTILES_PER_PLAYER = 25; // cap per owner
 const DASH_DISTANCE = 200; // total distance covered during dash
 const DASH_DURATION_MS = 220; // duration of dash
-const DASH_COOLDOWN_MS = 5000; // cooldown between dashes
+const DASH_COOLDOWN_MS = 3000; // cooldown between dashes
 const DASH_SPEED_PER_MS = DASH_DISTANCE / DASH_DURATION_MS;
+// English book attach constants
+const ENGLISH_BOOK_SLOW_PER = 0.05; // 5% per attached book
+const ENGLISH_BOOK_MAX_SLOW = 0.6;  // cap at 60%
+const ENGLISH_BOOK_DURATION_MS = 2000; // each hit refreshes all books to this TTL (shorter)
+// Math charge constants
+const MATH_MAX_CHARGE_MS = 2000; // full charge in 2s
+const MATH_MIN_SPEED = PROJECTILE_SPEED * 1.2;
+const MATH_MAX_SPEED = PROJECTILE_SPEED * 2.5;
+const MATH_MIN_DAMAGE = 18;
+const MATH_MAX_DAMAGE = 50;
+const MATH_MIN_LIFESPAN = 120;
+const MATH_MAX_LIFESPAN = 220;
+const MATH_COOLDOWN_MS = 1500; // after firing
+const MATH_EQUATIONS = [
+  'f(x)=ax^2+bx+c',
+  'sin^2θ+cos^2θ=1',
+  'a^2+b^2=c^2'
+];
 
 // --- Game State ---
 let players = {};
@@ -277,11 +295,27 @@ function gameLoop() {
         }
 
         const inputs = player.inputs;
+        // Apply owner slow if channeling Drama cone or Math charging
+        let speedMul = 1;
+        if (projectiles.some(p => p.behavior === 'cone' && p.anchorOwnerId === id)) {
+            speedMul *= 0.4; // stronger slow while using the cone
+        }
+        // Slow while charging Math
+        if (player.mathChargingStart) {
+            speedMul *= 0.6;
+        }
+        // Apply English book slow stacks
+        if (Array.isArray(player.attachedBooks) && player.attachedBooks.length > 0) {
+            const now = Date.now();
+            const active = player.attachedBooks.filter(b => b.expiresAt > now);
+            const slow = Math.min(ENGLISH_BOOK_MAX_SLOW, active.length * ENGLISH_BOOK_SLOW_PER);
+            speedMul *= Math.max(0.1, 1 - slow);
+        }
         player.velocity = { x: 0, y: 0 };
-        if (inputs.w) player.velocity.y = -PLAYER_SPEED;
-        if (inputs.s) player.velocity.y = PLAYER_SPEED;
-        if (inputs.a) player.velocity.x = -PLAYER_SPEED;
-        if (inputs.d) player.velocity.x = PLAYER_SPEED;
+        if (inputs.w) player.velocity.y = -PLAYER_SPEED * speedMul;
+        if (inputs.s) player.velocity.y =  PLAYER_SPEED * speedMul;
+        if (inputs.a) player.velocity.x = -PLAYER_SPEED * speedMul;
+        if (inputs.d) player.velocity.x =  PLAYER_SPEED * speedMul;
 
         // Update last non-zero move direction
         if (player.velocity.x !== 0 || player.velocity.y !== 0) {
@@ -290,17 +324,25 @@ function gameLoop() {
         }
 
         // Start dash if requested and off cooldown
-        if (inputs._dashRequested) {
+        if (player.pendingDash) {
             const now = Date.now();
             if (!player.lastDashAt || now - player.lastDashAt >= DASH_COOLDOWN_MS) {
-                const dir = player.lastMoveDirection || { x: 1, y: 0 };
+                // Prefer last non-zero move direction; fallback to aim; default right
+                let dir = player.lastMoveDirection;
+                if (!dir || (dir.x === 0 && dir.y === 0)) {
+                    if (typeof player.lastAimAngle === 'number') {
+                        dir = { x: Math.cos(player.lastAimAngle), y: Math.sin(player.lastAimAngle) };
+                    } else {
+                        dir = { x: 1, y: 0 };
+                    }
+                }
                 player.isDashing = true;
                 player.dashRemainingMs = DASH_DURATION_MS;
                 player.lastDashAt = now;
                 // Optionally zero out normal velocity during dash
                 player.velocity = { x: 0, y: 0 };
             }
-            inputs._dashRequested = false;
+            player.pendingDash = false;
         }
 
         // Apply movement: dash takes precedence while active, otherwise normal move
@@ -328,8 +370,15 @@ function gameLoop() {
             enemy.velocity = {x: Math.cos(angle) * ENEMY_SPEED, y: Math.sin(angle) * ENEMY_SPEED};
             enemy.moveTimer = ENEMY_AI_CHANGE_INTERVAL;
         }
-        enemy.position.x = Math.max(enemy.radius, Math.min(ARENA_WIDTH - enemy.radius, enemy.position.x + enemy.velocity.x));
-        enemy.position.y = Math.max(enemy.radius, Math.min(ARENA_HEIGHT - enemy.radius, enemy.position.y + enemy.velocity.y));
+        let enemySpeedMul = 1;
+        if (Array.isArray(enemy.attachedBooks) && enemy.attachedBooks.length > 0) {
+            const now = Date.now();
+            const active = enemy.attachedBooks.filter(b => b.expiresAt > now);
+            const slow = Math.min(ENGLISH_BOOK_MAX_SLOW, active.length * ENGLISH_BOOK_SLOW_PER);
+            enemySpeedMul *= Math.max(0.1, 1 - slow);
+        }
+        enemy.position.x = Math.max(enemy.radius, Math.min(ARENA_WIDTH - enemy.radius, enemy.position.x + enemy.velocity.x * enemySpeedMul));
+        enemy.position.y = Math.max(enemy.radius, Math.min(ARENA_HEIGHT - enemy.radius, enemy.position.y + enemy.velocity.y * enemySpeedMul));
     });
 
     // Update projectiles & check collisions
@@ -345,6 +394,137 @@ function gameLoop() {
             proj.position = { x: anchor.position.x, y: anchor.position.y };
             // grow length up to max
             proj.length = Math.min(proj.maxLength || 150, (proj.length || 0) + (proj.growPerTick || 10));
+            // Update direction based on latest aim
+            if (typeof anchor.lastAimAngle === 'number') {
+                proj.dirX = Math.cos(anchor.lastAimAngle);
+                proj.dirY = Math.sin(anchor.lastAimAngle);
+            }
+            // Damage enemies in grey tip segment; reduced damage in yellow body
+            const len = proj.length || 0;
+            const tipLen = proj.tipLength || 20;
+            const w = proj.width || 10;
+            const sx = proj.dirX || 1, sy = proj.dirY || 0;
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const enemy = enemies[i];
+                const px = enemy.position.x - proj.position.x;
+                const py = enemy.position.y - proj.position.y;
+                const u = (px * sx + py * sy);
+                const v = Math.abs(px * (-sy) + py * sx);
+                if (u >= Math.max(0, len - tipLen) && u <= len && v <= w) {
+                    enemy.health -= (proj.tipDamagePerTick || 2);
+                } else if (u >= 0 && u <= Math.max(0, len - tipLen) && v <= w) {
+                    enemy.health -= (proj.bodyDamagePerTick || 0.5);
+                }
+                if (enemy.health <= 0) {
+                    const owner = players[proj.anchorOwnerId];
+                    if (owner) owner.kills++;
+                    const deathPos = { x: enemy.position.x, y: enemy.position.y };
+                    enemies.splice(i, 1);
+                    // drop item
+                    spawnItemAt(deathPos);
+                }
+            }
+
+            // Damage players (except owner) on contact
+            for (const id in players) {
+                if (id === proj.anchorOwnerId) continue;
+                const p = players[id];
+                if (!p || p.isDead) continue;
+                const px = p.position.x - proj.position.x;
+                const py = p.position.y - proj.position.y;
+                const u = (px * sx + py * sy);
+                const v = Math.abs(px * (-sy) + py * sx);
+                let dmg = 0;
+                if (u >= Math.max(0, len - tipLen) && u <= len && v <= w) {
+                    dmg = (proj.tipDamagePerTick || 2);
+                } else if (u >= 0 && u <= Math.max(0, len - tipLen) && v <= w) {
+                    dmg = (proj.bodyDamagePerTick || 0.5);
+                }
+                if (dmg > 0) {
+                    p.health -= dmg;
+                    if (p.health <= 0) {
+                        p.isDead = true;
+                        p.respawnTimer = RESPAWN_TIME_MS;
+                        const owner = players[proj.anchorOwnerId];
+                        if (owner) owner.kills++;
+                        const deathPos = { x: p.position.x, y: p.position.y };
+                        spawnItemAt(deathPos);
+                    }
+                }
+            }
+        } else if (proj.behavior === 'cone' && proj.anchorOwnerId && players[proj.anchorOwnerId]) {
+            const anchor = players[proj.anchorOwnerId];
+            proj.position = { x: anchor.position.x, y: anchor.position.y };
+            if (typeof anchor.lastAimAngle === 'number') {
+                proj.dirX = Math.cos(anchor.lastAimAngle);
+                proj.dirY = Math.sin(anchor.lastAimAngle);
+            }
+            const sx = proj.dirX || 1, sy = proj.dirY || 0;
+            const range = proj.range || 200;
+            const halfAngle = (proj.angleWidth || (Math.PI / 3)) / 2;
+            const cosThresh = Math.cos(halfAngle);
+            const baseDmg = proj.tickDamage || 0.2; // slight increase to cone tick damage
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const enemy = enemies[i];
+                const vx = enemy.position.x - proj.position.x;
+                const vy = enemy.position.y - proj.position.y;
+                const dist = Math.hypot(vx, vy);
+                if (dist <= range) {
+                    const dot = (vx * sx + vy * sy) / (dist || 1);
+                    if (dot >= cosThresh) {
+                        enemy.health -= baseDmg;
+                        if (enemy.health <= 0) {
+                            const owner = players[proj.anchorOwnerId];
+                            if (owner) owner.kills++;
+                            const deathPos = { x: enemy.position.x, y: enemy.position.y };
+                            enemies.splice(i, 1);
+                            spawnItemAt(deathPos);
+                            continue;
+                        }
+                    }
+                }
+            }
+            for (const pid in players) {
+                if (pid === proj.anchorOwnerId) continue;
+                const pl = players[pid];
+                if (!pl || pl.isDead) continue;
+                const vx = pl.position.x - proj.position.x;
+                const vy = pl.position.y - proj.position.y;
+                const dist = Math.hypot(vx, vy);
+                if (dist <= range) {
+                    const dot = (vx * sx + vy * sy) / (dist || 1);
+                    if (dot >= cosThresh) {
+                        pl.health -= baseDmg;
+                    }
+                }
+            }
+            // Periodic music notes inside the cone (about every 0.5s)
+            proj._noteFrames = (proj._noteFrames || 0) + 1;
+            if (proj._noteFrames >= 30) { // ~0.5s at 60 FPS
+                proj._noteFrames = 0;
+                const baseAng = Math.atan2(sy, sx);
+                const half = (proj.angleWidth || (Math.PI / 3)) / 2;
+                const notesToSpawn = 1 + (Math.random() < 0.35 ? 1 : 0); // sometimes 2
+                for (let n = 0; n < notesToSpawn; n++) {
+                    const jitter = (Math.random() * 2 - 1) * half; // stay within cone
+                    const ang = baseAng + jitter;
+                    const sp = PROJECTILE_SPEED * (0.7 + Math.random() * 0.5);
+                    projectiles.push({
+                        id: `proj-${Math.random()}`,
+                        ownerId: proj.anchorOwnerId,
+                        position: { x: proj.position.x + sx * 22, y: proj.position.y + sy * 22 },
+                        velocity: { x: Math.cos(ang) * sp, y: Math.sin(ang) * sp },
+                        radius: 0,
+                        color: '#A855F7',
+                        text: '♪',
+                        fontSize: 18,
+                        angle: 0,
+                        rotationSpeed: 0,
+                        damage: 0.6,
+                        lifeSpan: 45
+                    });
+                }
+            }
         } else {
             proj.position.x += proj.velocity.x;
             proj.position.y += proj.velocity.y;
@@ -434,6 +614,22 @@ function gameLoop() {
             const dist = Math.hypot(proj.position.x - enemy.position.x, proj.position.y - enemy.position.y);
             if (dist < proj.radius + enemy.radius) {
                 enemy.health -= proj.damage;
+                // English: attach/refresh books if owner has English subject
+                const owner = players[proj.ownerId];
+                if (owner && normalizeSubjectKey(owner.subject || '') === 'english') {
+                    const now = Date.now();
+                    enemy.attachedBooks = enemy.attachedBooks || [];
+                    // Add a new visual book at a random angle and small radius
+                    enemy.attachedBooks.push({
+                        expiresAt: now + ENGLISH_BOOK_DURATION_MS,
+                        angle: Math.random() * Math.PI * 2,
+                        distance: enemy.radius * (0.6 + Math.random() * 0.4),
+                        durationMs: ENGLISH_BOOK_DURATION_MS,
+                        sprite: '/items/english.png'
+                    });
+                    // Refresh all existing books TTL
+                    enemy.attachedBooks = enemy.attachedBooks.map(b => ({ ...b, expiresAt: now + ENGLISH_BOOK_DURATION_MS }));
+                }
                 if(players[proj.ownerId]) {
                     if (enemy.health <= 0) {
                         players[proj.ownerId].kills++;
@@ -499,6 +695,20 @@ function gameLoop() {
             const dist = Math.hypot(proj.position.x - player.position.x, proj.position.y - player.position.y);
             if(dist < proj.radius + player.radius) {
                 player.health -= proj.damage;
+                // English: attach/refresh books if owner has English subject
+                const owner = players[proj.ownerId];
+                if (owner && normalizeSubjectKey(owner.subject || '') === 'english') {
+                    const now = Date.now();
+                    player.attachedBooks = player.attachedBooks || [];
+                    player.attachedBooks.push({
+                        expiresAt: now + ENGLISH_BOOK_DURATION_MS,
+                        angle: Math.random() * Math.PI * 2,
+                        distance: player.radius * (0.6 + Math.random() * 0.4),
+                        durationMs: ENGLISH_BOOK_DURATION_MS,
+                        sprite: '/items/english.png'
+                    });
+                    player.attachedBooks = player.attachedBooks.map(b => ({ ...b, expiresAt: now + ENGLISH_BOOK_DURATION_MS }));
+                }
                 if(player.health <= 0) {
                     player.isDead = true;
                     player.respawnTimer = RESPAWN_TIME_MS;
@@ -540,6 +750,21 @@ function gameLoop() {
         return true;
     });
 
+    // Decay slow effects for players and enemies
+    // Cleanup expired attached books
+    const nowForCleanup = Date.now();
+    for (const id in players) {
+        const p = players[id];
+        if (Array.isArray(p.attachedBooks)) {
+            p.attachedBooks = p.attachedBooks.filter(b => b.expiresAt > nowForCleanup);
+        }
+    }
+    enemies.forEach(e => {
+        if (Array.isArray(e.attachedBooks)) {
+            e.attachedBooks = e.attachedBooks.filter(b => b.expiresAt > nowForCleanup);
+        }
+    });
+
     // Players pick up items on collision
     if (items.length > 0) {
         const remainingItems = [];
@@ -568,7 +793,16 @@ function gameLoop() {
     // Throttle broadcast to ~30 fps to reduce bandwidth
     if (!global.lastBroadcast || Date.now() - global.lastBroadcast >= 33) {
         global.lastBroadcast = Date.now();
-        io.emit('state', { players, enemies, projectiles, items });
+        // Compute derived dash cooldown values per player for UI
+        const playersForClient = {};
+        for (const id in players) {
+            const p = players[id];
+            const last = p.lastDashAt || 0;
+            const elapsed = Date.now() - last;
+            const remaining = Math.max(0, DASH_COOLDOWN_MS - elapsed);
+            playersForClient[id] = { ...p, dashCooldownMs: remaining, dashCooldownTotalMs: DASH_COOLDOWN_MS };
+        }
+        io.emit('state', { players: playersForClient, enemies, projectiles, items });
     }
 }
 
@@ -588,7 +822,69 @@ io.on('connection', (socket) => {
                 _dashRequested: Boolean(inputs._dashRequested)
             };
             players[socket.id].inputs = normalized;
+            // Also store aim vector if provided
+            if (typeof inputs._aimDx === 'number' && typeof inputs._aimDy === 'number') {
+                const angle = Math.atan2(inputs._aimDy, inputs._aimDx);
+                players[socket.id].lastAimAngle = angle;
+            }
+            // Edge-triggered dash: queue pending dash this tick
+            if (inputs._dashRequested) {
+                players[socket.id].pendingDash = true;
+            }
         }
+    });
+
+    // Receive continuous aim updates (used by Design tape)
+    socket.on('aim', (angle) => {
+        const p = players[socket.id];
+        if (!p) return;
+        p.lastAimAngle = angle;
+    });
+
+    // Release event to fire Math sniper based on charge
+    socket.on('shootRelease', (angle) => {
+        const player = players[socket.id];
+        if (!player || player.isDead) return;
+        const subjKey = normalizeSubjectKey(player.subject || '');
+        if (subjKey !== 'math') return;
+        const now = Date.now();
+        const last = player.lastShotAt || 0;
+        // Enforce cooldown on release regardless of charge
+        if (now - last < MATH_COOLDOWN_MS) return;
+        // Require a charge to be in progress to fire
+        if (!player.mathChargingStart) return;
+        const chargeMs = Math.min(MATH_MAX_CHARGE_MS, Math.max(0, (player.mathChargingStart ? now - player.mathChargingStart : 0)));
+        const t = Math.min(1, chargeMs / MATH_MAX_CHARGE_MS);
+        // Scale parameters
+        const speed = MATH_MIN_SPEED + (MATH_MAX_SPEED - MATH_MIN_SPEED) * t;
+        const damage = Math.round(MATH_MIN_DAMAGE + (MATH_MAX_DAMAGE - MATH_MIN_DAMAGE) * t);
+        const lifeSpan = Math.round(MATH_MIN_LIFESPAN + (MATH_MAX_LIFESPAN - MATH_MIN_LIFESPAN) * t);
+        const text = player.mathEquation || 'y=mx+b';
+        const base = {
+            id: `proj-${Math.random()}`,
+            ownerId: socket.id,
+            position: { ...player.position },
+            velocity: { x: Math.cos(angle) * speed, y: Math.sin(angle) * speed },
+            radius: 0,
+            color: '#FDE68A',
+            damage,
+            lifeSpan,
+            text,
+            fontSize: 18,
+            angle: angle,
+            rotationSpeed: 0
+        };
+        const currentCount = ownerActiveProjectileCounts.get(socket.id) || 0;
+        if (currentCount < MAX_ACTIVE_PROJECTILES_PER_PLAYER) {
+            projectiles.push(base);
+            ownerActiveProjectileCounts.set(socket.id, currentCount + 1);
+            player.lastShotAt = now; // apply cooldown
+        }
+        // Reset charge state
+        player.mathChargingStart = undefined;
+        player.mathChargeMs = 0;
+        player.mathEquationProgress = 0;
+        player.mathEquation = undefined;
     });
 
     socket.on('shoot', (angle) => {
@@ -597,17 +893,24 @@ io.on('connection', (socket) => {
             const now = Date.now();
             const last = player.lastShotAt || 0;
             const subjKey = normalizeSubjectKey(player.subject || '');
-            const subjectCooldown = subjKey === 'coding' ? 60 : (subjKey === 'physics' ? 2500 : SHOOT_COOLDOWN_MS);
+            const subjectCooldown = subjKey === 'coding' ? 60 : (subjKey === 'physics' ? 2500 : (subjKey === 'drama' ? 0 : SHOOT_COOLDOWN_MS));
             // For Physics: allow re-cast early if all orbiting bullets are gone
             let hasActiveOrbiters = false;
             if (subjKey === 'physics') {
                 hasActiveOrbiters = projectiles.some(p => p.behavior === 'orbit' && p.anchorOwnerId === socket.id);
             }
-            if (now - last < subjectCooldown && (subjKey !== 'physics' || hasActiveOrbiters)) return;
+            if (subjKey === 'math') {
+                // Allow updates while holding charge; disallow starting when in cooldown
+                const isCharging = Boolean(player.mathChargingStart);
+                if (!isCharging && (now - last < MATH_COOLDOWN_MS)) return;
+            } else {
+                if (now - last < subjectCooldown && (subjKey !== 'physics' || hasActiveOrbiters)) return;
+            }
             const currentCount = ownerActiveProjectileCounts.get(socket.id) || 0;
             const capacityLeft = Math.max(0, MAX_ACTIVE_PROJECTILES_PER_PLAYER - currentCount);
             if (capacityLeft <= 0) return;
-            player.lastShotAt = now;
+            // For subjects that fire instantly, record lastShotAt now
+            if (subjKey !== 'math') player.lastShotAt = now;
             const base = {
                 id: `proj-${Math.random()}`,
                 ownerId: socket.id,
@@ -673,6 +976,22 @@ io.on('connection', (socket) => {
                   spawnedCount += 1;
                 }
                 player.codingLaneIdx = (player.codingLaneIdx + perShot) % lanes;
+            } else if (normalizeSubjectKey(player.subject) === 'math') {
+                // Begin charging: set charge start and equation; do not fire yet
+                if (!player.mathChargingStart) {
+                  player.mathChargingStart = now;
+                  player.mathEquation = MATH_EQUATIONS[Math.floor(Math.random() * MATH_EQUATIONS.length)];
+                  player.mathEquationProgress = 0;
+                  player.mathChargeMs = 0;
+                } else {
+                  // update charge while holding
+                  const held = Math.min(MATH_MAX_CHARGE_MS, now - player.mathChargingStart);
+                  player.mathChargeMs = held;
+                  const eq = player.mathEquation || '';
+                  player.mathEquationProgress = Math.min(1, eq.length > 0 ? held / MATH_MAX_CHARGE_MS : 0);
+                }
+                // Do not spawn projectile now
+                spawnedCount += 0;
             } else if (normalizeSubjectKey(player.subject) === 'physics') {
                 // Multiple rings farther out, mixed sizes/damage, slight speed variance, alternating directions
                 const rings = [
@@ -740,7 +1059,49 @@ io.on('connection', (socket) => {
                     tipLength: 22,
                     bodyColor: '#FACC15', // yellow
                     tipColor: '#9CA3AF',  // gray
-                    damagePerTick: 2
+                    tipDamagePerTick: 2,
+                    bodyDamagePerTick: 0.5
+                  });
+                  spawnedCount += 1;
+                }
+            } else if (normalizeSubjectKey(player.subject) === 'drama') {
+                // Spawn or refresh a cone; ignore projectile cap for visualization
+                const existingCone = projectiles.find(p => p.behavior === 'cone' && p.anchorOwnerId === socket.id);
+                const range = 250;
+                const width = Math.PI / 3; // 60 degrees total
+                const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+                if (existingCone) {
+                    existingCone.lifeSpan = 20;
+                    existingCone.dirX = dir.x;
+                    existingCone.dirY = dir.y;
+                } else {
+                    projectiles.push({
+                        ...base,
+                        position: { ...player.position },
+                        velocity: { x: 0, y: 0 },
+                        radius: 0,
+                        color: '#6D28D9',
+                        damage: 0,
+                        lifeSpan: 20,
+                        behavior: 'cone',
+                        anchorOwnerId: socket.id,
+                        dirX: dir.x,
+                        dirY: dir.y,
+                        range: range,
+                        angleWidth: width
+                    });
+                }
+                // Do not count cones against projectile cap
+                spawnedCount += 0;
+            } else if (normalizeSubjectKey(player.subject) === 'english') {
+                if (capacityLeft >= 1) {
+                  projectiles.push({
+                    ...base,
+                    radius: 9,
+                    color: '#FBBF24',
+                    sprite: '/items/english.png',
+                    damage: 2,
+                    lifeSpan: 90
                   });
                   spawnedCount += 1;
                 }
@@ -761,6 +1122,8 @@ io.on('connection', (socket) => {
                 }
             } else {
                 if (capacityLeft >= 1) {
+                  // Default non-subject projectile
+                  // Tag English hits by owner subject check in collision logic
                   projectiles.push(base);
                   spawnedCount += 1;
                 }
